@@ -48,6 +48,20 @@ const state = vi.hoisted(() => ({
         input: DeleteProjectInput;
       }) => Promise<AsyncResult.Success<void>>
     >(),
+  rescan:
+    vi.fn<
+      (request: {
+        environmentId: EnvironmentId;
+        input: object;
+      }) => Promise<AsyncResult.AsyncResult<{ truncated?: boolean }, Error>>
+    >(),
+  import:
+    vi.fn<
+      (request: {
+        environmentId: EnvironmentId;
+        input: { projectId: ProjectId; expectedWorkspaceRoot: string };
+      }) => Promise<AsyncResult.Success<{ importedCount: number; skippedCount: number }>>
+    >(),
   confirm: vi.fn<() => Promise<boolean>>(),
   releaseUploads: vi.fn(),
   clearDraft: vi.fn(),
@@ -95,9 +109,14 @@ vi.mock(import("~/state/projects"), async (original) => {
     } as unknown as typeof actual.projectEnvironment,
   };
 });
+vi.mock(import("~/state/agentSessions"), async (original) => ({
+  ...(await original()),
+  agentSessionRescan: "rescan" as never,
+  agentSessionImport: "import" as never,
+}));
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
-  useAtomCommand: ((command: "update" | "delete") => state[command]) as never,
+  useAtomCommand: ((command: "update" | "delete" | "rescan" | "import") => state[command]) as never,
 }));
 vi.mock(import("~/hooks/useSettings"), async (original) => ({
   ...(await original()),
@@ -212,6 +231,8 @@ function setup() {
     return AsyncResult.success(undefined);
   });
   state.delete.mockResolvedValue(AsyncResult.success(undefined));
+  state.rescan.mockResolvedValue(AsyncResult.success({ truncated: false }));
+  state.import.mockResolvedValue(AsyncResult.success({ importedCount: 2, skippedCount: 0 }));
   state.confirm.mockResolvedValue(true);
   useComposerDraftStore.setState({ clearProjectDraftThreadId: state.clearDraft });
 }
@@ -345,6 +366,58 @@ describe("project organization", () => {
       [primaryId, true],
       [remoteId, true],
     ]);
+  });
+});
+
+describe("session import", () => {
+  it("rescans, then imports each checkout and reports the total", async () => {
+    setup();
+    await using _screen = await mountPanel();
+    await userEvent.click(page.getByRole("button", { name: "Import" }));
+    await vi.waitFor(() => expect(state.toast).toHaveBeenCalledOnce());
+    expect(state.rescan.mock.calls.map(([request]) => request.environmentId)).toEqual([
+      primaryId,
+      remoteId,
+    ]);
+    expect(state.import.mock.calls.map(([request]) => request)).toEqual(
+      state.projects.map((project) => ({
+        environmentId: project.environmentId,
+        input: { projectId: project.id, expectedWorkspaceRoot: project.workspaceRoot },
+      })),
+    );
+    expect(state.rescan.mock.invocationCallOrder[0]).toBeLessThan(
+      state.import.mock.invocationCallOrder[0]!,
+    );
+    expect(state.toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "success",
+        description: "4 sessions from the last 30 days are imported.",
+      }),
+    );
+  });
+
+  it("still imports after a failed rescan and warns that sessions may be missing", async () => {
+    setup();
+    state.rescan.mockResolvedValue(
+      AsyncResult.failure<{ truncated?: boolean }, Error>(Cause.fail(new Error("scan failed"))),
+    );
+    state.import.mockResolvedValue(AsyncResult.success({ importedCount: 0, skippedCount: 0 }));
+    await using _screen = await mountPanel();
+    await userEvent.click(page.getByRole("button", { name: "Import" }));
+    await vi.waitFor(() => expect(state.toast).toHaveBeenCalledOnce());
+    expect(state.import).toHaveBeenCalledTimes(2);
+    expect(state.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "warning", title: "Some sessions may be missing" }),
+    );
+  });
+
+  it("skips a checkout this connection cannot change", async () => {
+    setup();
+    await using _screen = await mountPanel();
+    await grant(remoteId, AsyncResult.success(session([])));
+    await userEvent.click(page.getByRole("button", { name: "Import" }));
+    await vi.waitFor(() => expect(state.toast).toHaveBeenCalledOnce());
+    expect(state.import.mock.calls.map(([request]) => request.environmentId)).toEqual([primaryId]);
   });
 });
 

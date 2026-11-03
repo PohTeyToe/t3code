@@ -169,10 +169,15 @@ access. Source control contains automatic pull, the default pull request merge m
 generation. The same rows edit environment defaults or project overrides depending on the
 project crumb.
 
-The Projects category, under Code, holds the project's name, icon, actions,
+The Projects category, under Code, holds the project's name, icon, session import, actions,
 checkouts and removal. Actions belong to a project: editing them creates the project's own list
 on each selected environment, and reset returns to the environment's shared list. A project's
 `t3.json` actions can be imported there.
+
+To bring in Claude Code, Codex and Pi conversations that ran in the project's folders during the
+last 30 days, select **Import** in the **Import sessions** row. Run it again to pick up newer
+conversations; ones already imported are skipped. One run reads up to 100 conversation files per
+checkout, so a large backlog takes a few runs.
 
 Settings a repository can also declare in `t3.json`, such as the workspace for new threads,
 resolve in one order: a project override, then the environment setting, then `t3.json`, then the
