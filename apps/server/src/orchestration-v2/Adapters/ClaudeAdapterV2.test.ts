@@ -15704,11 +15704,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
   const WORKFLOW_TASK_ID = "task-workflow-run";
   const WORKFLOW_TOOL_USE_ID = "toolu-workflow-run";
   const makeWorkflowHarnessWithOptions = (
-    options?: Parameters<typeof makeWakeHarnessWithOptions>[0],
+    options?: Parameters<typeof makeWakeHarnessWithOptions>[0] & {
+      // Turns run outside the session's cwd with a CLAUDE_CONFIG_DIR relative to the turn.
+      readonly turnInOtherCwd?: boolean;
+    },
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
-      const configDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-wf-" });
+      const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-wf-" });
+      const configDir = options?.turnInOtherCwd ? NodePath.join(tempDir, ".claude") : tempDir;
+      const turnRuntimePolicy = options?.turnInOtherCwd
+        ? ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            ...CLAUDE_TEST_RUNTIME_POLICY,
+            cwd: tempDir,
+          })
+        : CLAUDE_TEST_RUNTIME_POLICY;
       const transcriptDir = NodePath.join(configDir, "projects", "workflow");
       yield* fileSystem.makeDirectory(transcriptDir, { recursive: true });
       yield* fileSystem.writeFileString(
@@ -15717,9 +15727,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       const harness = yield* makeWakeHarnessWithOptions({
         ...options,
-        environment: { ...options?.environment, CLAUDE_CONFIG_DIR: configDir },
+        environment: {
+          ...options?.environment,
+          CLAUDE_CONFIG_DIR: options?.turnInOtherCwd ? ".claude" : configDir,
+        },
       });
-      return { ...harness, transcriptDir };
+      return { ...harness, transcriptDir, turnRuntimePolicy };
     });
   const makeWorkflowHarness = makeWorkflowHarnessWithOptions();
 
@@ -16448,99 +16461,106 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("projects workflow member threads after resuming a restarted session", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const harness = yield* makeWorkflowHarnessWithOptions({
-          subagentLaunchToolUseId: WORKFLOW_TOOL_USE_ID,
-        });
-        yield* harness.runtime.startTurn(
-          makeClaudeTestTurnInput({
-            threadId: harness.threadId,
-            providerThread: harness.providerThread,
-            now: yield* DateTime.now,
-            attemptId: RunAttemptId.make("attempt-claude-workflow-resume"),
-            text: "Continue the workflow.",
-            attachments: [],
-          }),
-        );
-        yield* harness.offerAndWait(
-          claudeSdkFrame({
-            ...workflowToolUse,
-            message: {
-              model: "claude-sonnet-4-6",
-              content: [
-                { type: "tool_use", id: "toolu-resume-workflow", name: "SendMessage", input: {} },
-              ],
-            },
-          }),
-        );
-        yield* harness.offerAndWait(
-          claudeSdkFrame({
-            ...workflowTaskStarted,
-            tool_use_id: "toolu-resume-workflow",
-            prompt: "Continue the workflow.",
-          }),
-        );
-        yield* harness.offerAndWait(workflowLaunchAck(harness.transcriptDir));
-        yield* harness.offerAndWait(
-          workflowSnapshot({ uuid: "00000000-0000-4000-8000-000000001040", state: "start" }),
-        );
-        yield* harness.offerAndWait(
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001041", result: "Resumed." }),
-        );
-        yield* Queue.take(harness.terminalReceipts);
-        const member = workflowMemberEvents(harness.events, 1).at(-1)?.subagent;
-        const coordinator = workflowCoordinatorEvents(harness.events).at(-1)?.subagent;
-        assert.isDefined(member);
-        assert.equal(member?.status, "running");
-        assert.isTrue(
-          harness.events.some(
+  it.effect.each([false, true])(
+    "projects workflow member threads after resuming a restarted session (turn in other cwd: %s)",
+    (turnInOtherCwd) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWorkflowHarnessWithOptions({
+            subagentLaunchToolUseId: WORKFLOW_TOOL_USE_ID,
+            turnInOtherCwd,
+          });
+          yield* harness.runtime.startTurn({
+            ...makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("attempt-claude-workflow-resume"),
+              text: "Continue the workflow.",
+              attachments: [],
+            }),
+            runtimePolicy: harness.turnRuntimePolicy,
+          });
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...workflowToolUse,
+              message: {
+                model: "claude-sonnet-4-6",
+                content: [
+                  { type: "tool_use", id: "toolu-resume-workflow", name: "SendMessage", input: {} },
+                ],
+              },
+            }),
+          );
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...workflowTaskStarted,
+              tool_use_id: "toolu-resume-workflow",
+              prompt: "Continue the workflow.",
+            }),
+          );
+          yield* harness.offerAndWait(workflowLaunchAck(harness.transcriptDir));
+          yield* harness.offerAndWait(
+            workflowSnapshot({ uuid: "00000000-0000-4000-8000-000000001040", state: "start" }),
+          );
+          yield* harness.offerAndWait(
+            makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001041", result: "Resumed." }),
+          );
+          yield* Queue.take(harness.terminalReceipts);
+          const member = workflowMemberEvents(harness.events, 1).at(-1)?.subagent;
+          const coordinator = workflowCoordinatorEvents(harness.events).at(-1)?.subagent;
+          assert.isDefined(member);
+          assert.equal(member?.status, "running");
+          assert.isTrue(
+            harness.events.some(
+              (event) =>
+                event.type === "app_thread.created" && event.appThread.id === member?.childThreadId,
+            ),
+          );
+          assert.deepEqual(
+            threadMessages(harness.events, member?.childThreadId).map(
+              (event) => event.message.text,
+            ),
+            ["Reply with exactly: A1", "A1 from the transcript"],
+          );
+          assert.isDefined(coordinator?.childThreadId);
+          const recoveredThreads = harness.events.filter(
             (event) =>
-              event.type === "app_thread.created" && event.appThread.id === member?.childThreadId,
-          ),
-        );
-        assert.deepEqual(
-          threadMessages(harness.events, member?.childThreadId).map((event) => event.message.text),
-          ["Reply with exactly: A1", "A1 from the transcript"],
-        );
-        assert.isDefined(coordinator?.childThreadId);
-        const recoveredThreads = harness.events.filter(
-          (event) =>
-            event.type === "app_thread.created" &&
-            event.appThread.id === coordinator?.childThreadId,
-        );
-        assert.lengthOf(recoveredThreads, 1);
-        const recovered = recoveredThreads[0];
-        assert.equal(recovered?.type, "app_thread.created");
-        if (recovered?.type !== "app_thread.created") throw new Error("Expected recovered thread");
-        assert.isTrue(recovered.createOnly);
-        assert.deepEqual(recovered.appThread.lineage, {
-          parentThreadId: harness.threadId,
-          relationshipToParent: "subagent",
-          rootThreadId: harness.threadId,
-        });
-        assert.equal(recovered.appThread.createdBy, "agent");
-        assert.equal(recovered.appThread.creationSource, "provider");
-        assert.isBelow(
-          harness.events.indexOf(recovered),
-          harness.events.findIndex(
-            (event) =>
-              event.type === "subagent.updated" &&
-              event.subagent.childThreadId === coordinator?.childThreadId,
-          ),
-        );
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
-            NodeCrypto.layer,
+              event.type === "app_thread.created" &&
+              event.appThread.id === coordinator?.childThreadId,
+          );
+          assert.lengthOf(recoveredThreads, 1);
+          const recovered = recoveredThreads[0];
+          assert.equal(recovered?.type, "app_thread.created");
+          if (recovered?.type !== "app_thread.created")
+            throw new Error("Expected recovered thread");
+          assert.isTrue(recovered.createOnly);
+          assert.deepEqual(recovered.appThread.lineage, {
+            parentThreadId: harness.threadId,
+            relationshipToParent: "subagent",
+            rootThreadId: harness.threadId,
+          });
+          assert.equal(recovered.appThread.createdBy, "agent");
+          assert.equal(recovered.appThread.creationSource, "provider");
+          assert.isBelow(
+            harness.events.indexOf(recovered),
+            harness.events.findIndex(
+              (event) =>
+                event.type === "subagent.updated" &&
+                event.subagent.childThreadId === coordinator?.childThreadId,
+            ),
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
           ),
         ),
       ),
-    ),
   );
 
   it.effect.each([
@@ -17012,100 +17032,103 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("clears workflow member metadata only after a successful transcript read", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const harness = yield* makeWorkflowHarness;
-        const now = yield* DateTime.now;
-        yield* harness.runtime.startTurn(
-          makeClaudeTestTurnInput({
-            threadId: harness.threadId,
-            providerThread: harness.providerThread,
-            now,
-            attemptId: RunAttemptId.make("attempt-claude-workflow-metadata"),
-            text: "Run the alpha workflow in the background.",
-            attachments: [],
-          }),
-        );
-        yield* harness.offerAndWait(workflowToolUse);
-        yield* harness.offerAndWait(workflowTaskStarted);
-        yield* harness.offerAndWait(workflowLaunchAck(harness.transcriptDir));
-        yield* harness.offerAndWait(
-          workflowSnapshot({ uuid: "00000000-0000-4000-8000-000000001040", state: "done" }),
-        );
-        yield* harness.until(
-          () =>
-            workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow?.agents[0]
-              ?.effort === "xhigh",
-        );
-        let coordinator = workflowCoordinatorEvents(harness.events).at(-1)!.subagent;
-        assert.equal(coordinator.workflow?.agents[0]?.speed, "standard");
+  it.effect.each([false, true])(
+    "clears workflow member metadata only after a successful transcript read (turn in other cwd: %s)",
+    (turnInOtherCwd) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeWorkflowHarnessWithOptions({ turnInOtherCwd });
+          const now = yield* DateTime.now;
+          yield* harness.runtime.startTurn({
+            ...makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-claude-workflow-metadata"),
+              text: "Run the alpha workflow in the background.",
+              attachments: [],
+            }),
+            runtimePolicy: harness.turnRuntimePolicy,
+          });
+          yield* harness.offerAndWait(workflowToolUse);
+          yield* harness.offerAndWait(workflowTaskStarted);
+          yield* harness.offerAndWait(workflowLaunchAck(harness.transcriptDir));
+          yield* harness.offerAndWait(
+            workflowSnapshot({ uuid: "00000000-0000-4000-8000-000000001040", state: "done" }),
+          );
+          yield* harness.until(
+            () =>
+              workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow?.agents[0]
+                ?.effort === "xhigh",
+          );
+          let coordinator = workflowCoordinatorEvents(harness.events).at(-1)!.subagent;
+          assert.equal(coordinator.workflow?.agents[0]?.speed, "standard");
 
-        const transcriptPath = NodePath.join(harness.transcriptDir, "agent-a1.jsonl");
-        NodeFS.renameSync(transcriptPath, `${transcriptPath}.saved`);
-        yield* harness.offerAndWait(
-          workflowSnapshot({
-            uuid: "00000000-0000-4000-8000-000000001041",
-            state: "done",
-            label: "alpha:unreadable",
-          }),
-        );
-        yield* harness.until(
-          () =>
-            workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow?.agents[0]
-              ?.label === "alpha:unreadable",
-        );
-        coordinator = workflowCoordinatorEvents(harness.events).at(-1)!.subagent;
-        assert.equal(coordinator.workflow?.agents[0]?.effort, "xhigh");
-        assert.equal(coordinator.workflow?.agents[0]?.speed, "standard");
+          const transcriptPath = NodePath.join(harness.transcriptDir, "agent-a1.jsonl");
+          NodeFS.renameSync(transcriptPath, `${transcriptPath}.saved`);
+          yield* harness.offerAndWait(
+            workflowSnapshot({
+              uuid: "00000000-0000-4000-8000-000000001041",
+              state: "done",
+              label: "alpha:unreadable",
+            }),
+          );
+          yield* harness.until(
+            () =>
+              workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow?.agents[0]
+                ?.label === "alpha:unreadable",
+          );
+          coordinator = workflowCoordinatorEvents(harness.events).at(-1)!.subagent;
+          assert.equal(coordinator.workflow?.agents[0]?.effort, "xhigh");
+          assert.equal(coordinator.workflow?.agents[0]?.speed, "standard");
 
-        NodeFS.renameSync(`${transcriptPath}.saved`, transcriptPath);
-        NodeFS.appendFileSync(
-          transcriptPath,
-          '{"type":"assistant","uuid":"wf-metadata-cleared","message":{"role":"assistant","stop_reason":"end_turn","id":"msg_new","content":[{"type":"text","text":"New answer without metadata"}]}}\n',
-        );
-        yield* harness.offerAndWait(
-          workflowSnapshot({
-            uuid: "00000000-0000-4000-8000-000000001042",
-            state: "done",
-            label: "alpha:new-response",
-          }),
-        );
-        yield* harness.until(() => {
+          NodeFS.renameSync(`${transcriptPath}.saved`, transcriptPath);
+          NodeFS.appendFileSync(
+            transcriptPath,
+            '{"type":"assistant","uuid":"wf-metadata-cleared","message":{"role":"assistant","stop_reason":"end_turn","id":"msg_new","content":[{"type":"text","text":"New answer without metadata"}]}}\n',
+          );
+          yield* harness.offerAndWait(
+            workflowSnapshot({
+              uuid: "00000000-0000-4000-8000-000000001042",
+              state: "done",
+              label: "alpha:new-response",
+            }),
+          );
+          yield* harness.until(() => {
+            const member = workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow
+              ?.agents[0];
+            return (
+              member?.label === "alpha:new-response" &&
+              member.effort === undefined &&
+              member.speed === undefined
+            );
+          });
+          yield* harness.offerAndWait(
+            makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001043", result: "Done." }),
+          );
+          yield* Queue.take(harness.terminalReceipts);
           const member = workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow
             ?.agents[0];
-          return (
-            member?.label === "alpha:new-response" &&
-            member.effort === undefined &&
-            member.speed === undefined
+          assert.isUndefined(member?.effort);
+          assert.isUndefined(member?.speed);
+          const childThreadId = member?.childThreadId;
+          assert.deepEqual(
+            threadMessages(harness.events, childThreadId)
+              .filter((event) => event.message.role === "assistant")
+              .map((event) => event.message.text),
+            ["A1 from the transcript", "New answer without metadata"],
           );
-        });
-        yield* harness.offerAndWait(
-          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000001043", result: "Done." }),
-        );
-        yield* Queue.take(harness.terminalReceipts);
-        const member = workflowCoordinatorEvents(harness.events).at(-1)?.subagent.workflow
-          ?.agents[0];
-        assert.isUndefined(member?.effort);
-        assert.isUndefined(member?.speed);
-        const childThreadId = member?.childThreadId;
-        assert.deepEqual(
-          threadMessages(harness.events, childThreadId)
-            .filter((event) => event.message.role === "assistant")
-            .map((event) => event.message.text),
-          ["A1 from the transcript", "New answer without metadata"],
-        );
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
-            NodeCrypto.layer,
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
           ),
         ),
       ),
-    ),
   );
 
   it.effect("answers settled workflow members from a transcript, or the snapshot excerpt", () =>

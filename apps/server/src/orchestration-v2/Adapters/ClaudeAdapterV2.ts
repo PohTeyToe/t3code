@@ -4171,6 +4171,8 @@ interface ActiveClaudeSubagent {
   readonly turnItemOrdinal: number;
   readonly runToolUseId: string | null;
   readonly effort: string | undefined;
+  /** The cwd of the turn whose CLI process runs this task; a relative CLAUDE_CONFIG_DIR resolves against it. */
+  readonly cwd: string | null;
   nextChildItemOrdinal: number;
   resultItemOrdinal: number | null;
   lastAssistantText: string | null;
@@ -5958,6 +5960,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ),
             runToolUseId: launchToolUseId,
             effort: undefined,
+            cwd: resume.context.input.runtimePolicy.cwd,
             nextChildItemOrdinal: 100,
             resultItemOrdinal: null,
             lastAssistantText: null,
@@ -6263,7 +6266,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ? {}
                     : {
                         configDir: path.resolve(
-                          session.cwd,
+                          input.coordinator.cwd ?? session.cwd,
                           adapterOptions.environment.CLAUDE_CONFIG_DIR,
                         ),
                       }),
@@ -6599,6 +6602,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : (resumeToolUseId ?? existingSubagent.runToolUseId),
             childThread: existingSubagent?.childThread ?? null,
             effort,
+            cwd: input.context.input.runtimePolicy.cwd,
             nextChildItemOrdinal: existingSubagent?.nextChildItemOrdinal ?? 100,
             resultItemOrdinal: existingSubagent?.resultItemOrdinal ?? null,
             lastAssistantText:
