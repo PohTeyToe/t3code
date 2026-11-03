@@ -2719,6 +2719,8 @@ describe("ClaudeAdapterV2 native session identity", () => {
     providerTurnOrdinal: number,
     nativeThreadHasTurns?: boolean,
     importedNativeThreadId?: string,
+    // Runs the turn outside the session's cwd with a CLAUDE_CONFIG_DIR relative to the turn.
+    turnInOtherCwd = false,
   ) =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2728,13 +2730,20 @@ describe("ClaudeAdapterV2 native session identity", () => {
         const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
           prefix: "t3-claude-v2-session-identity-",
         });
+        const configDir = turnInOtherCwd ? path.join(attachmentsDir, ".claude") : attachmentsDir;
+        const turnRuntimePolicy = turnInOtherCwd
+          ? ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              ...CLAUDE_TEST_RUNTIME_POLICY,
+              cwd: attachmentsDir,
+            })
+          : CLAUDE_TEST_RUNTIME_POLICY;
         if (importedNativeThreadId !== undefined) {
           // An unreadable copy in another project must not hide the readable one.
           yield* fileSystem.makeDirectory(
-            path.join(attachmentsDir, "projects", "-other", `${importedNativeThreadId}.jsonl`),
+            path.join(configDir, "projects", "-other", `${importedNativeThreadId}.jsonl`),
             { recursive: true },
           );
-          const projectDir = path.join(attachmentsDir, "projects", "-workspace");
+          const projectDir = path.join(configDir, "projects", "-workspace");
           yield* fileSystem.makeDirectory(projectDir, { recursive: true });
           yield* fileSystem.writeFileString(
             path.join(projectDir, `${importedNativeThreadId}.jsonl`),
@@ -2745,7 +2754,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: DEFAULT_CLAUDE_SETTINGS,
-          environment: { CLAUDE_CONFIG_DIR: attachmentsDir },
+          environment: { CLAUDE_CONFIG_DIR: turnInOtherCwd ? ".claude" : attachmentsDir },
           attachmentsDir,
           fileSystem,
           path,
@@ -2794,7 +2803,7 @@ describe("ClaudeAdapterV2 native session identity", () => {
             : yield* runtime.resumeThread({
                 threadId,
                 modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-                runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+                runtimePolicy: turnRuntimePolicy,
                 providerThread: {
                   id: idAllocator.derive.providerThread({
                     driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
@@ -2824,8 +2833,8 @@ describe("ClaudeAdapterV2 native session identity", () => {
                   updatedAt: now,
                 },
               });
-        yield* runtime.startTurn(
-          makeClaudeTestTurnInput({
+        yield* runtime.startTurn({
+          ...makeClaudeTestTurnInput({
             threadId,
             providerThread,
             now,
@@ -2835,7 +2844,8 @@ describe("ClaudeAdapterV2 native session identity", () => {
             providerTurnOrdinal,
             ...(nativeThreadHasTurns === undefined ? {} : { nativeThreadHasTurns }),
           }),
-        );
+          runtimePolicy: turnRuntimePolicy,
+        });
         return openedQueries;
       }).pipe(
         Effect.provide(
@@ -2872,10 +2882,17 @@ describe("ClaudeAdapterV2 native session identity", () => {
 
   it.effect("resumes an imported native session on its first T3 turn", () =>
     Effect.gen(function* () {
-      const openedQueries = yield* openTurnWithOrdinal(1, false, "imported-native-session");
-      assert.equal(openedQueries.length, 1);
-      assert.equal(openedQueries[0]?.options.resume, "imported-native-session");
-      assert.equal(openedQueries[0]?.options.sessionId, undefined);
+      for (const turnInOtherCwd of [false, true]) {
+        const openedQueries = yield* openTurnWithOrdinal(
+          1,
+          false,
+          "imported-native-session",
+          turnInOtherCwd,
+        );
+        assert.equal(openedQueries.length, 1);
+        assert.equal(openedQueries[0]?.options.resume, "imported-native-session");
+        assert.equal(openedQueries[0]?.options.sessionId, undefined);
+      }
     }),
   );
 });

@@ -11301,13 +11301,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         yield* Effect.addFinalizer(() => closeSession());
 
         // Metadata-only transcripts cannot be resumed or recreated; fail resumeThread to trigger a fresh session and handoff.
+        // A relative CLAUDE_CONFIG_DIR resolves against the cwd the CLI runs the turn in.
         const claudeTranscriptState = Effect.fn("ClaudeAdapterV2.claudeTranscriptState")(function* (
           nativeThreadId: string,
+          cwd: string,
         ) {
           const configuredDir = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
           const projectsDir = path.join(
             configuredDir.length > 0
-              ? path.resolve(session.cwd, configuredDir)
+              ? path.resolve(cwd, configuredDir)
               : path.join(yield* HostProcess.HomeDirectory, ".claude"),
             "projects",
           );
@@ -11427,7 +11429,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
           ),
           resumeThread: Effect.fn("ClaudeAdapterV2.resumeThread")(
-            function* (threadInput: { readonly providerThread: OrchestrationV2ProviderThread }) {
+            function* (threadInput: {
+              readonly providerThread: OrchestrationV2ProviderThread;
+              readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+            }) {
               const nativeThreadId = threadInput.providerThread.nativeThreadRef?.nativeId;
               if (
                 nativeThreadId !== undefined &&
@@ -11436,9 +11441,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 (yield* Ref.get(queryContext))?.nativeThreadId !== nativeThreadId
               ) {
                 // An unreadable transcript leaves the resume to the CLI.
-                const transcript = yield* claudeTranscriptState(nativeThreadId).pipe(
-                  Effect.orElseSucceed(() => "missing" as const),
-                );
+                const transcript = yield* claudeTranscriptState(
+                  nativeThreadId,
+                  threadInput.runtimePolicy?.cwd ?? session.cwd,
+                ).pipe(Effect.orElseSucceed(() => "missing" as const));
                 if (transcript === "empty") {
                   return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                     driver: CLAUDE_PROVIDER,
