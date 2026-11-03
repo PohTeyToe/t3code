@@ -81,6 +81,10 @@ are read from each enabled Pi provider's session directory, which follows
 `PI_CODING_AGENT_SESSION_DIR` and `PI_CODING_AGENT_DIR` in its environment. A
 Pi conversation imports its active branch, the one Pi reopens.
 
+Runs that no person started are skipped: subagents, `codex exec`, and `claude -p`
+or SDK runs whose first prompt came from a program, unless the run was later renamed or a
+person typed in it.
+
 Conversation import is best effort. T3 Code keeps the first user prompt and the
 newest remaining visible user and assistant messages, with 200 messages total.
 It omits tool activity and attachments. For Codex, it omits generated setup

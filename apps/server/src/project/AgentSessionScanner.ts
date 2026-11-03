@@ -57,6 +57,10 @@ const MAX_METADATA_BYTES_PER_SOURCE = 64 * 1024 * 1024;
 const MAX_METADATA_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
 const MAX_METADATA_RECORDS_PER_SOURCE = 100_000;
 const MAX_METADATA_RECORDS_PER_TRANSCRIPT = 1_000;
+// A later rename or human turn of a headless Claude run lands near the end of its transcript.
+// Tail checks get their own budget so thousands of `claude -p` runs never starve discovery.
+const CLAUDE_TAIL_BYTES = 32 * 1024;
+const MAX_CLAUDE_TAIL_BYTES_PER_SOURCE = 32 * 1024 * 1024;
 const RECENT_THREAD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // Screenshot-heavy transcripts can reach GiB; select fields while streaming to avoid allocating payloads.
 const MAX_IMPORTED_TRANSCRIPT_BYTES = 4 * 1024 * 1024 * 1024;
@@ -223,6 +227,7 @@ interface MetadataReadBudget {
   bytesRemaining: number;
   operationsRemaining: number;
   recordsRemaining: number;
+  claudeTailBytesRemaining: number;
   truncated: boolean;
 }
 
@@ -658,8 +663,63 @@ function isT3ManagedWorktree(
   );
 }
 
-// false stops metadata scanning for an excluded rollout, even if later records contain a cwd.
-function extractCwd(line: string, source: AgentSessionSource): string | null | false {
+// Setup records ahead of a Claude transcript's first prompt carry its cwd; the prompt itself
+// tells a headless run apart.
+interface ClaudeTranscriptStart {
+  cwd: string | null;
+  renamed: boolean;
+}
+
+// `claude -p` and other SDK runs log an `sdk-*` entrypoint, as do apps that host chats through
+// the SDK. A first prompt no person typed returns false; readCwd then checks the transcript's
+// tail for a rename or a human turn before treating it as a headless worker. Like transcript
+// reading, this keeps the first cwd.
+function extractClaudeCwd(
+  record: Record<string, unknown>,
+  start: ClaudeTranscriptStart,
+): string | null | false {
+  if (record.type === "custom-title") start.renamed = true;
+  const payload = record.payload;
+  const nestedCwd =
+    typeof payload === "object" && payload !== null
+      ? (payload as Record<string, unknown>).cwd
+      : undefined;
+  const cwd = [record.cwd, nestedCwd].find(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  );
+  if (cwd !== undefined) start.cwd ??= cwd;
+  if (start.cwd === null) return null;
+  const entrypoint = typeof record.entrypoint === "string" ? record.entrypoint : null;
+  const sdk = entrypoint?.startsWith("sdk-") === true;
+  if (start.renamed || (entrypoint !== null && !sdk)) return start.cwd;
+  if (record.type !== "user" || record.isMeta === true) return null;
+  return sdk && typeof record.turnOrigin === "string" && record.turnOrigin !== "human"
+    ? false
+    : start.cwd;
+}
+
+// Tool results are user records without a turnOrigin, so only an explicit sign of a person counts:
+// a rename, an interactive entrypoint, or a prompt marked human.
+function claudeLineShowsPerson(line: string): boolean {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  if (typeof record !== "object" || record === null) return false;
+  const { type, entrypoint, isMeta, turnOrigin } = record as Record<string, unknown>;
+  if (type === "custom-title") return true;
+  if (typeof entrypoint === "string" && !entrypoint.startsWith("sdk-")) return true;
+  return type === "user" && isMeta !== true && turnOrigin === "human";
+}
+
+// false stops metadata scanning for an excluded transcript, even if later records contain a cwd.
+function extractCwd(
+  line: string,
+  source: AgentSessionSource,
+  claudeStart: ClaudeTranscriptStart,
+): string | null | false {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -669,6 +729,7 @@ function extractCwd(line: string, source: AgentSessionSource): string | null | f
   if (typeof parsed !== "object" || parsed === null) return null;
 
   const record = parsed as Record<string, unknown>;
+  if (source === "claudeAgent") return extractClaudeCwd(record, claudeStart);
   if (typeof record.cwd === "string" && record.cwd.trim().length > 0) {
     return record.cwd;
   }
@@ -676,11 +737,13 @@ function extractCwd(line: string, source: AgentSessionSource): string | null | f
   if (typeof payload === "object" && payload !== null) {
     if (source === "codex" && record.type === "session_meta") {
       const sessionSource = (payload as Record<string, unknown>).source;
+      // `exec` marks a headless run: `codex exec`, or a background task of the desktop app.
       if (
-        typeof sessionSource === "object" &&
-        sessionSource !== null &&
-        !Array.isArray(sessionSource) &&
-        (Object.hasOwn(sessionSource, "subagent") || Object.hasOwn(sessionSource, "subAgent"))
+        sessionSource === "exec" ||
+        (typeof sessionSource === "object" &&
+          sessionSource !== null &&
+          !Array.isArray(sessionSource) &&
+          (Object.hasOwn(sessionSource, "subagent") || Object.hasOwn(sessionSource, "subAgent")))
       ) {
         return false;
       }
@@ -925,6 +988,7 @@ export const make = Effect.gen(function* () {
       return null;
     }
     budget.operationsRemaining -= 1;
+    const claudeStart: ClaudeTranscriptStart = { cwd: null, renamed: false };
     return yield* Effect.scoped(
       fileSystem.open(transcript.filePath, { flag: "r" }).pipe(
         Effect.flatMap((file) =>
@@ -950,8 +1014,23 @@ export const make = Effect.gen(function* () {
               const record = remaining + decoder.decode();
               return record.length === 0 || !reserveRecord()
                 ? null
-                : extractCwd(record.trim(), source);
+                : extractCwd(record.trim(), source, claudeStart);
             };
+
+            // Any rename or human turn in the tail makes a headless-looking run eligible.
+            const claudeTailCwd = Effect.fnUntraced(function* () {
+              const start = Math.max(0, transcript.size - CLAUDE_TAIL_BYTES);
+              const size = transcript.size - start;
+              if (size > budget.claudeTailBytesRemaining) return false;
+              budget.claudeTailBytesRemaining -= size;
+              yield* file.seek(BigInt(start), "start");
+              const bytes = yield* file.readAlloc(size);
+              if (Option.isNone(bytes)) return false;
+              const lines = new TextDecoder().decode(bytes.value).split("\n");
+              // A tail read can start mid-record.
+              const person = (start > 0 ? lines.slice(1) : lines).some(claudeLineShowsPerson);
+              return person ? (claudeStart.cwd ?? false) : false;
+            });
 
             while (bytesRead < maxBytes) {
               if (budget.bytesRemaining === 0 || budget.operationsRemaining === 0) {
@@ -977,20 +1056,25 @@ export const make = Effect.gen(function* () {
 
               for (const line of lines) {
                 if (!reserveRecord()) return null;
-                const cwd = extractCwd(line.trim(), source);
+                const cwd = extractCwd(line.trim(), source, claudeStart);
+                if (cwd === false && source === "claudeAgent") return yield* claudeTailCwd();
                 if (cwd !== null) return cwd;
               }
             }
 
             if (bytesRead < transcript.size) {
-              budget.truncated = true;
+              if (claudeStart.cwd === null) budget.truncated = true;
               return null;
             }
             return readLastRecord();
           }),
         ),
       ),
-    ).pipe(Effect.orElseSucceed(() => null));
+    ).pipe(
+      Effect.orElseSucceed(() => null),
+      // A Claude prompt beyond the read limits keeps the transcript eligible.
+      Effect.map((cwd) => cwd ?? claudeStart.cwd),
+    );
   });
 
   const readTranscript = Effect.fn("AgentSessionScanner.readTranscript")(function* (
@@ -1471,6 +1555,7 @@ export const make = Effect.gen(function* () {
         bytesRemaining: MAX_METADATA_BYTES_PER_SOURCE,
         operationsRemaining: MAX_METADATA_OPERATIONS_PER_SOURCE,
         recordsRemaining: MAX_METADATA_RECORDS_PER_SOURCE,
+        claudeTailBytesRemaining: MAX_CLAUDE_TAIL_BYTES_PER_SOURCE,
         truncated: false,
       };
       raw.push(...(yield* groupTranscriptsByCwd(source, selectedTranscripts, metadataBudget)));
