@@ -39,6 +39,7 @@ import {
   respondToThreadUserInput,
   dismissThreadUserInput,
   revertThreadCheckpoint,
+  pruneThreadRuns,
   setThreadInteractionMode,
   setThreadRuntimeMode,
   pinThread,
@@ -290,6 +291,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     revertCheckpoint: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:revert-checkpoint",
       execute: revertThreadCheckpoint,
+      scheduler,
+      concurrency,
+    }),
+    pruneRuns: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:prune-runs",
+      execute: pruneThreadRuns,
       scheduler,
       concurrency,
     }),

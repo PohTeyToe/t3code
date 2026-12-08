@@ -166,6 +166,20 @@ This removes the selected message and later conversation from the active thread
 and provider history. It does not undo external actions or separate provider
 memory. The action is available only when the provider supports rewind.
 
+## Remove a turn
+
+On web and desktop, choose **Remove turn** beneath a sent message to drop that
+message and its reply from an idle thread, keeping the turns after it. The turn
+leaves the chat and the model's context for good, and files stay as they are.
+
+Removing the newest turn rewinds the provider's own session. Removing an older
+one starts a new provider session from a summary of the turns left, so the
+model keeps the gist of a long thread but loses detail. Agents and scripts can
+do the same with the `t3_thread_prune` tool or `t3 thread prune`.
+
+A fork lists every turn up to its fork point, including ones removed from the
+source thread. A fork made after the removal does not send them to its model.
+
 ## Prompt stash
 
 On web and desktop, press `Cmd+S` on macOS or `Ctrl+S` on Windows and Linux to save

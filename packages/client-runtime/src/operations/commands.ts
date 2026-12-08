@@ -214,6 +214,10 @@ export interface RevertThreadCheckpointInput extends ThreadCommandInput {
   readonly turnCount?: number;
 }
 
+export interface PruneThreadRunsInput extends ThreadCommandInput {
+  readonly runIds: ReadonlyArray<RunId>;
+}
+
 export type StopThreadSessionInput = ThreadCommandInput;
 
 export interface ForkThreadFromRunInput extends CommandMetadata {
@@ -957,6 +961,17 @@ export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThrea
     });
   },
 );
+
+export const pruneThreadRuns = Effect.fn("EnvironmentCommands.pruneThreadRuns")(function* (
+  input: PruneThreadRunsInput,
+) {
+  return yield* dispatch({
+    type: "thread.runs.prune",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    runIds: input.runIds,
+  });
+});
 
 export const stopThreadSession = Effect.fn("EnvironmentCommands.stopThreadSession")(function* (
   input: StopThreadSessionInput,

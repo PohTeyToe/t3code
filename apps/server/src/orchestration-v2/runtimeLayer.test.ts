@@ -965,6 +965,104 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }),
   );
 
+  it.effect(
+    "prunes the newest turn by rollback, then by dropping the session once that failed",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const { threadId } = yield* seedFailingRollbackThread("runtime-prune-newest");
+        const seeded = yield* orchestrator.getThreadProjection(threadId);
+        const run = seeded.runs[0]!;
+        const providerThread = seeded.providerThreads[0]!;
+        const prune = (commandId: CommandId) =>
+          orchestrator.dispatch({
+            type: "thread.runs.prune",
+            commandId,
+            threadId,
+            runIds: [run.id],
+          });
+
+        const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+        const busy = yield* prune(CommandId.make("runtime-prune-newest-busy")).pipe(Effect.flip);
+        assert.match(String(busy.cause), /Stop the current turn/);
+        assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          commandId: CommandId.make("runtime-prune-newest-complete"),
+          events: [
+            {
+              id: EventId.make("runtime-prune-newest-complete"),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+            {
+              id: EventId.make("runtime-prune-newest-native-session"),
+              type: "provider-thread.updated",
+              threadId,
+              driver: providerThread.driver,
+              providerInstanceId: providerThread.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                ...providerThread,
+                nativeThreadRef: {
+                  driver: providerThread.driver,
+                  nativeId: "runtime-prune-newest-native",
+                  strength: "strong",
+                },
+                lastRunOrdinal: run.ordinal,
+              },
+            },
+          ],
+        });
+        const commandId = CommandId.make("runtime-prune-newest");
+        const accepted = yield* prune(commandId);
+        assert.deepEqual(
+          accepted.storedEvents.map((stored) => stored.event.type),
+          ["thread.metadata-updated", "checkpoint.rollback-requested"],
+        );
+        assert.deepEqual(
+          (yield* outbox.listByCommandId(commandId)).map((effect) =>
+            effect.request.type === "provider-thread.rollback" ? effect.request.restoreFiles : null,
+          ),
+          [false],
+        );
+        const overlapping = yield* prune(CommandId.make("runtime-prune-newest-overlap")).pipe(
+          Effect.flip,
+        );
+        assert.match(String(overlapping.cause), /still being removed/);
+
+        for (let attempt = 0; attempt < 5; attempt++) {
+          yield* worker.drain();
+          yield* TestClock.adjust("30 seconds");
+        }
+        const failed = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(failed.thread.rollbackFailure?.requestId, commandId);
+        assert.deepEqual(
+          failed.runs.map((candidate) => candidate.status),
+          ["completed"],
+        );
+
+        yield* prune(CommandId.make("runtime-prune-newest-retry"));
+        const retried = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          retried.runs.map((candidate) => candidate.status),
+          ["rolled_back"],
+        );
+        assert.isNull(retried.thread.rollbackFailure);
+        assert.deepEqual(
+          retried.providerThreads.map((candidate) => candidate.nativeThreadRef),
+          [null],
+        );
+      }),
+  );
+
   it.effect("rejects non-ready rollback targets before persisting events or effects", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

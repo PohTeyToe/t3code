@@ -388,12 +388,30 @@ export const layer: Layer.Layer<
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
         ContextHandoffService.isSideChatContextHandoff(handoff);
-      const handoffs = projection.contextHandoffs.filter(
-        (handoff) =>
-          !isSideChatHandoff(handoff) &&
-          (handoff.transferId == null || !subagentResultTransfers.has(handoff.transferId)) &&
-          isPendingForRun(handoff),
+      const removedRunIds = new Set(
+        projection.runs.filter((source) => source.status === "rolled_back").map(({ id }) => id),
       );
+      const isRemoved = (message: { readonly runId: RunId | null }) =>
+        message.runId !== null && removedRunIds.has(message.runId);
+      // A handoff stored before its source turns were removed must not bring them back.
+      const withoutRemovedRuns = (handoff: OrchestrationV2ContextHandoff) =>
+        handoff.history?.messages.some(isRemoved) === true
+          ? {
+              ...handoff,
+              history: {
+                ...handoff.history,
+                messages: handoff.history.messages.filter((message) => !isRemoved(message)),
+              },
+            }
+          : handoff;
+      const handoffs = projection.contextHandoffs
+        .filter(
+          (handoff) =>
+            !isSideChatHandoff(handoff) &&
+            (handoff.transferId == null || !subagentResultTransfers.has(handoff.transferId)) &&
+            isPendingForRun(handoff),
+        )
+        .map(withoutRemovedRuns);
       // Carried forward until a provider turn accepts it, also after a provider switch.
       const sideChatHandoff = projection.contextHandoffs.find(
         (handoff) =>
@@ -1092,12 +1110,16 @@ export const layer: Layer.Layer<
             coveredRunOrdinals: { from: 1, to: Math.max(1, run.ordinal - 1) },
             strategy: "full_thread_summary",
             runs: projection.runs,
-            items: (yield* projectionStore.getTurnStartHistory(input.threadId)).filter(
-              (item) =>
-                item.runId === null ||
-                projection.runs.some(
-                  (source) => source.id === item.runId && source.ordinal < run.ordinal,
-                ),
+            // Rolled-back and pruned runs left the conversation, so the rebuilt session skips them.
+            items: ContextHandoffService.visibleConversationItems(
+              projection,
+              (yield* projectionStore.getTurnStartHistory(input.threadId)).filter(
+                (item) =>
+                  item.runId === null ||
+                  projection.runs.some(
+                    (source) => source.id === item.runId && source.ordinal < run.ordinal,
+                  ),
+              ),
             ),
             createdAt,
           });
@@ -1230,7 +1252,14 @@ export const layer: Layer.Layer<
           });
           return loaded;
         }
-        if (providerThread.nativeThreadRef === null) {
+        // A prune dropped the native session that held this thread's earlier turns.
+        const prunedNativeHistory =
+          providerThread.nativeThreadRef === null &&
+          projection.providerTurns.some(
+            (turn) =>
+              turn.providerThreadId === providerThread.id && turn.runAttemptId !== attempt.id,
+          );
+        if (providerThread.nativeThreadRef === null && !prunedNativeHistory) {
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
           return yield* loadFromProvider(
             session.ensureThread({
@@ -1250,14 +1279,16 @@ export const layer: Layer.Layer<
             handoff.delivery?.status === "pending",
         );
         const resumed = yield* Effect.result(
-          uncertainDelivery
+          uncertainDelivery || prunedNativeHistory
             ? Effect.fail(
                 new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: session.driver,
                   threadId: projection.thread.id,
                   providerThreadId: providerThread.id,
                   runId,
-                  cause: "Uncertain native history injection",
+                  cause: prunedNativeHistory
+                    ? "Native history was pruned"
+                    : "Uncertain native history injection",
                 }),
               )
             : session.resumeThread({
@@ -1327,11 +1358,13 @@ export const layer: Layer.Layer<
           driver: session.driver,
           providerThreadId: providerThread.id,
           runId,
-          reason: uncertainDelivery
-            ? "uncertain_history_delivery"
-            : resumed._tag === "Success"
-              ? "handoff_budget_exhausted"
-              : "resume_failed",
+          reason: prunedNativeHistory
+            ? "pruned_history"
+            : uncertainDelivery
+              ? "uncertain_history_delivery"
+              : resumed._tag === "Success"
+                ? "handoff_budget_exhausted"
+                : "resume_failed",
           errorTag: resumed._tag === "Failure" ? resumed.failure._tag : "ContextHandoffBudgetError",
         });
         const replacement = yield* loadFromProvider(

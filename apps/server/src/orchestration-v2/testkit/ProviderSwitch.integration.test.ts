@@ -1351,6 +1351,269 @@ describe("orchestration v2 provider switching", () => {
       ),
   );
 
+  it.live.each([
+    { pruned: 2, name: "a middle turn" },
+    { pruned: 3, name: "the newest turn of a provider that cannot roll back" },
+  ])("rebuilds the provider session without $name", ({ pruned: prunedOrdinal }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const name = `prune-turn-${prunedOrdinal}`;
+        const cwd = yield* checkpointWorkspace(name);
+        const text = (kind: string, ordinal: number) =>
+          ordinal === prunedOrdinal ? `pruned ${kind}` : `kept ${kind} ${ordinal}`;
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        const closedSessions = yield* Ref.make<ReadonlyArray<string>>([]);
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: {
+              ...ClaudeProviderCapabilitiesV2,
+              threads: {
+                ...ClaudeProviderCapabilitiesV2.threads,
+                canRollbackThread: prunedOrdinal !== 3,
+              },
+            },
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: {
+              1: text("answer", 1),
+              2: text("answer", 2),
+              3: text("answer", 3),
+            },
+            capturedTurns,
+            injectedHistory,
+            closedSessions,
+            nativeThreadGeneration: yield* Ref.make(0),
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const runToCompletion = Effect.fn("runToCompletion")(function* (ordinal: number) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`prune:${ordinal}`),
+              threadId,
+              messageId: MessageId.make(`prune:${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text: text("request", ordinal),
+              attachments: [],
+              modelSelection: CLAUDE_MODEL_SELECTION,
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === ordinal &&
+                  (event.payload.status === "completed" || event.payload.status === "failed"),
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("prune:create"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Prune a turn",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          for (const ordinal of [1, 2, 3]) yield* runToCompletion(ordinal);
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(yield* Ref.get(injectedHistory), []);
+          // The newest turn has a checkpoint to truncate to; only the provider stands in the way.
+          assert.isTrue(
+            before.checkpoints.some(
+              (checkpoint) => checkpoint.status === "ready" && checkpoint.appRunOrdinal === 2,
+            ),
+          );
+
+          yield* orchestrator.dispatch({
+            type: "thread.runs.prune",
+            commandId: CommandId.make("prune:prune"),
+            threadId,
+            ...(prunedOrdinal === 3
+              ? { afterRunId: before.runs[1]!.id }
+              : { runIds: [before.runs[1]!.id] }),
+          });
+          yield* worker.drain();
+          const pruned = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            pruned.runs.map((run) => run.status),
+            [1, 2, 3].map((ordinal) => (ordinal === prunedOrdinal ? "rolled_back" : "completed")),
+          );
+          assert.deepEqual(
+            pruned.providerThreads.map((providerThread) => providerThread.nativeThreadRef),
+            [null],
+          );
+          assert.deepEqual<unknown>(yield* Ref.get(closedSessions), [
+            before.providerThreads[0]!.providerSessionId,
+          ]);
+
+          yield* runToCompletion(4);
+          yield* runToCompletion(5);
+          const turns = yield* Ref.get(capturedTurns);
+          assert.notEqual(turns[3]?.nativeThreadId, turns[0]?.nativeThreadId);
+          assert.isFalse(turns[3]?.nativeThreadHasTurns);
+          assert.equal(turns[4]?.nativeThreadId, turns[3]?.nativeThreadId);
+          assert.isTrue(turns[4]?.nativeThreadHasTurns);
+          const history = yield* encodeJson(yield* Ref.get(injectedHistory));
+          for (const ordinal of [1, 2, 3].filter((ordinal) => ordinal !== prunedOrdinal)) {
+            assert.include(history, text("request", ordinal));
+            assert.include(history, text("answer", ordinal));
+          }
+          assert.notInclude(history, "pruned");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name,
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+    ),
+  );
+
+  it.live("keeps a removed turn out of every provider session and stored handoff", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("prune-handoff");
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
+        const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            responseByRunOrdinal: { 1: "pruned answer" },
+            capturedTurns,
+          }),
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: { 2: "kept answer 2", 3: "kept answer 3" },
+            capturedTurns,
+            injectedHistory,
+            // Its handoff of run 1 stays stored for the next Codex turn.
+            failedRunOrdinals: new Set([2]),
+            nativeThreadGeneration: yield* Ref.make(0),
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const runToEnd = Effect.fn("runToEnd")(function* (
+            ordinal: number,
+            modelSelection: ModelSelection,
+            text: string,
+          ) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`prune-handoff:${ordinal}`),
+              threadId,
+              messageId: MessageId.make(`prune-handoff:${ordinal}`),
+              createdBy: "user",
+              creationSource: "web",
+              text,
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === ordinal &&
+                  (event.payload.status === "completed" || event.payload.status === "failed"),
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("prune-handoff:create"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Prune a handed-off turn",
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          yield* runToEnd(1, CLAUDE_MODEL_SELECTION, "pruned request");
+          yield* runToEnd(2, CODEX_MODEL_SELECTION, "kept request 2");
+          const before = yield* orchestrator.getThreadProjection(threadId);
+          assert.include(yield* encodeJson(before.contextHandoffs), "pruned answer");
+
+          yield* orchestrator.dispatch({
+            type: "thread.runs.prune",
+            commandId: CommandId.make("prune-handoff:prune"),
+            threadId,
+            runIds: [before.runs[0]!.id],
+          });
+          yield* worker.drain();
+          const pruned = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(pruned.thread.activeProviderThreadId, before.thread.activeProviderThreadId);
+          assert.deepEqual(
+            pruned.providerThreads.map(({ nativeThreadRef, lastRunOrdinal }) => ({
+              nativeThreadRef,
+              lastRunOrdinal,
+            })),
+            before.providerThreads.map(() => ({ nativeThreadRef: null, lastRunOrdinal: null })),
+          );
+
+          const injectedBefore = (yield* Ref.get(injectedHistory)).length;
+          yield* runToEnd(3, CODEX_MODEL_SELECTION, "kept request 3");
+          const delivered = yield* encodeJson([
+            (yield* Ref.get(injectedHistory)).slice(injectedBefore),
+            (yield* Ref.get(capturedTurns)).at(-1)?.text,
+          ]);
+          assert.include(delivered, "kept request 2");
+          assert.notInclude(delivered, "pruned");
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              {
+                name: "prune-handoff",
+                runtimePolicyOverride: {
+                  cwd,
+                  approvalPolicy: "never",
+                  sandboxPolicy: { type: "readOnly" },
+                },
+              },
+              layerRegistry,
+            ),
+          ),
+        );
+      }),
+    ),
+  );
+
   it.live.each(["an older handoff", "a missed request"] as const)(
     "keeps the latest turn when a resume fallback also delivers %s",
     (older) =>

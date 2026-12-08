@@ -102,6 +102,7 @@ id=$(t3 thread start . "Find why the tests are slow")
 t3 thread send "$id" "Now fix it" --wait
 t3 thread show "$id"
 t3 thread list
+t3 thread prune "$id" <run-id>
 ```
 
 `.` means the project that contains the current folder; a project id also
@@ -113,6 +114,11 @@ the message to read it from stdin.
 `--wait` prints the agent's reply. It exits 1 when the run fails or stops, and
 2 when the agent waits for an answer you give in the app. Add `--json` for a
 result that always includes the thread id.
+
+`prune` removes finished turns from an idle thread, as
+[Remove a turn](composer.md#remove-a-turn) does. Name the turns by run id, or
+pass `--after <run-id>` to remove every turn after one. `t3 thread show --json`
+lists each message's run id.
 
 ## Remove an agent
 

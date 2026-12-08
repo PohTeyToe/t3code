@@ -1,4 +1,5 @@
 import {
+  OrchestrationV2DispatchCommandResult,
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadResult,
@@ -38,6 +39,8 @@ import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
  */
 const WAIT_SLICE_MS = 15_000;
 const READ_PAGE_LIMIT = 100;
+const PRUNE_CONFIRM_READS = 20;
+const PRUNE_RUN_LIMIT = 50;
 const TITLE_MAX_CHARS = 80;
 
 export class ThreadServerNotRunningError extends Schema.TaggedError<ThreadServerNotRunningError>()(
@@ -508,6 +511,64 @@ const finishRun = Effect.fn("cli.thread.finishRun")(function* (
   }
 });
 
+/**
+ * Removing the newest turns finishes after the tool returns, once the provider truncates its
+ * session, so this reads the thread until they are gone.
+ */
+export const pruneRuns = Effect.fn("cli.thread.pruneRuns")(function* (
+  tools: ThreadTools,
+  input: {
+    readonly threadId: ThreadId;
+    readonly runIds: ReadonlyArray<RunId>;
+    readonly afterRunId: RunId | undefined;
+  },
+) {
+  const readRuns = () =>
+    tools
+      .call(
+        "t3_thread_read",
+        { threadId: input.threadId, limit: 1, runLimit: PRUNE_RUN_LIMIT },
+        OrchestratorMcpThreadReadResult,
+      )
+      .pipe(Effect.map((read) => read.recentRuns));
+  const before = yield* readRuns();
+  const anchor = before.find((run) => run.runId === input.afterRunId);
+  const targets = before
+    .filter(
+      (run) =>
+        ["completed", "failed", "cancelled", "interrupted"].includes(run.status) &&
+        (input.runIds.includes(run.runId) ||
+          (anchor !== undefined && run.ordinal > anchor.ordinal)),
+    )
+    .map((run) => run.runId);
+  yield* tools.call(
+    "t3_thread_prune",
+    {
+      threadId: input.threadId,
+      ...(input.runIds.length === 0 ? {} : { runIds: input.runIds }),
+      ...(input.afterRunId === undefined ? {} : { afterRunId: input.afterRunId }),
+    },
+    OrchestrationV2DispatchCommandResult,
+  );
+  // Runs older than the read window cannot be watched, so their removal is not confirmed.
+  const inWindow =
+    (input.afterRunId === undefined || anchor !== undefined) &&
+    input.runIds.every((runId) => before.some((run) => run.runId === runId));
+  if (!inWindow) return undefined;
+  for (let read = 0; read < PRUNE_CONFIRM_READS; read++) {
+    const runs = yield* readRuns();
+    if (runs.every((run) => !targets.includes(run.runId) || run.status === "rolled_back")) {
+      return targets;
+    }
+    yield* Effect.sleep("500 millis");
+  }
+  return yield* new ThreadToolFailedError({
+    tool: "t3_thread_prune",
+    detail:
+      "The provider has not truncated its session yet, so the turns are still there. If it fails, run this again to remove them by restarting the session.",
+  });
+});
+
 export const titleFromMessage = (message: string) => {
   const firstLine = message.trim().split("\n")[0]?.trim() ?? "";
   if (firstLine.length <= TITLE_MAX_CHARS) return firstLine;
@@ -762,12 +823,62 @@ const threadShowCommand = Command.make("show", {
   ),
 );
 
+const decodeRunIdValue = Schema.decodeUnknownEffect(RunId);
+const decodeRunId = (value: string) =>
+  decodeRunIdValue(value.trim()).pipe(
+    Effect.mapError(() => new ThreadUsageError({ detail: `'${value}' is not a run id.` })),
+  );
+
+const threadPruneCommand = Command.make("prune", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  runs: Argument.String("run").pipe(
+    Argument.withDescription("Run id of a turn to remove. `t3 thread show --json` lists them."),
+    Argument.atLeast(0),
+  ),
+  after: Flag.String("after").pipe(
+    Flag.withDescription("Remove every turn after this run id, like rewinding the chat to it."),
+    Flag.optional,
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Remove finished turns from an idle thread's chat and from the model's context. Files stay as they are.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      const runIds = yield* Effect.forEach(flags.runs, decodeRunId);
+      const afterRunId = Option.isSome(flags.after)
+        ? yield* decodeRunId(flags.after.value)
+        : undefined;
+      if (runIds.length === 0 && afterRunId === undefined) {
+        return yield* new ThreadUsageError({ detail: "Pass run ids to remove, or --after <run>." });
+      }
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.prune")(function* (tools) {
+          const removedRunIds = yield* pruneRuns(tools, { threadId, runIds, afterRunId });
+          yield* flags.json
+            ? printJson({ threadId, removedRunIds: removedRunIds ?? null })
+            : Console.log(
+                removedRunIds === undefined
+                  ? `Removal accepted. Those turns are older than the newest ${PRUNE_RUN_LIMIT}, so this did not wait for them to go.`
+                  : `Removed ${removedRunIds.length} turn(s).`,
+              );
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
-  Command.withDescription("Start, message, and read threads on the running server."),
+  Command.withDescription("Start, message, read, and prune threads on the running server."),
   Command.withSubcommands([
     threadListCommand,
     threadStartCommand,
     threadSendCommand,
     threadShowCommand,
+    threadPruneCommand,
   ]),
 );

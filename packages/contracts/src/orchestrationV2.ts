@@ -3296,6 +3296,17 @@ export const OrchestrationV2Command = Schema.Union([
     scopeId: CheckpointScopeId,
     checkpointId: CheckpointId,
   }),
+  /**
+   * Drops finished runs from the chat and the provider's context: `runIds`, plus every
+   * finished run after `afterRunId`. Files are never restored.
+   */
+  Schema.Struct({
+    type: Schema.Literal("thread.runs.prune"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runIds: Schema.optional(Schema.Array(RunId)),
+    afterRunId: Schema.optional(RunId),
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.fork"),
     ...OrchestrationV2CreationFields,

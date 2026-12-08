@@ -189,6 +189,11 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import {
+  holdsPrunedRuns,
+  planThreadRunsDetach,
+  selectThreadRunsToPrune,
+} from "./ThreadRunsPrune.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -585,6 +590,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "runtime-request.delivery.fail":
     case "thread.user-input.dismiss":
     case "checkpoint.rollback":
+    case "thread.runs.prune":
     case "checkpoint.rollback.fail":
     case "thread.background-work.settle":
     case "thread.interrupt.unresponsive":
@@ -12153,6 +12159,104 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   /**
+   * The end of a conversation with a ready checkpoint before it truncates the native session
+   * like a conversation-only revert. Anything else drops the native session.
+   */
+  const dispatchThreadRunsPrune = Effect.fn("Orchestrator.dispatchThreadRunsPrune")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "thread.runs.prune" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const projection = yield* loadProjectionForCommand(command, [
+      "runs",
+      "providerThreads",
+      "providerSessions",
+      "checkpoints",
+    ]);
+    const selection = selectThreadRunsToPrune({ command, projection });
+    if (selection.type === "rejected") {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: selection.cause,
+      });
+    }
+    const rollbackRequestId = projection.thread.rollbackRequestId;
+    const rollbackEffects =
+      rollbackRequestId === undefined
+        ? []
+        : yield* effectOutbox.listByCommandId(rollbackRequestId).pipe(mapDispatchError(command));
+    // A running truncation would write its own view of the session over this one.
+    if (
+      rollbackEffects.some((effect) => effect.status === "pending" || effect.status === "running")
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Turns are still being removed from this thread. Try again in a moment.",
+      });
+    }
+    // A truncation the provider failed last time is not tried again, so a retry always removes.
+    const truncationFailed = (projection.thread.rollbackFailure ?? null) !== null;
+    // Truncating the active session is enough only when no other session saw the runs.
+    const holders = projection.providerThreads.filter((providerThread) =>
+      holdsPrunedRuns(providerThread, selection.firstOrdinal),
+    );
+    const onlyActiveHolds =
+      holders.length === 1 && holders[0]?.id === projection.thread.activeProviderThreadId;
+    if (selection.tailCheckpoint !== undefined && !truncationFailed && onlyActiveHolds) {
+      const eventsBefore = yield* Ref.get(events);
+      const effectsBefore = yield* Ref.get(effects);
+      const truncated = yield* Effect.result(
+        dispatchCheckpointRollback(
+          {
+            type: "checkpoint.rollback",
+            restoreFiles: false,
+            commandId: command.commandId,
+            threadId: command.threadId,
+            scopeId: selection.tailCheckpoint.scopeId,
+            checkpointId: selection.tailCheckpoint.id,
+          },
+          events,
+          effects,
+        ),
+      );
+      if (truncated._tag === "Success") return;
+      // The provider cannot truncate here, so fall back to dropping its session.
+      yield* Ref.set(events, eventsBefore);
+      yield* Ref.set(effects, effectsBefore);
+    }
+    const { nodes } = yield* loadProjectionForCommand(command, ["nodes"], {
+      nodeIds: selection.runs.flatMap((run) => (run.rootNodeId === null ? [] : [run.rootNodeId])),
+    });
+    const now = yield* DateTime.now;
+    if (truncationFailed) {
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: command.threadId,
+        providerInstanceId: projection.thread.providerInstanceId,
+        occurredAt: now,
+        payload: { ...projection.thread, rollbackFailure: null, updatedAt: now },
+      });
+    }
+    const plan = yield* mapDispatchError(command)(
+      planThreadRunsDetach({
+        command,
+        runs: selection.runs,
+        activeProviderThreadId: projection.thread.activeProviderThreadId,
+        projection: { ...projection, nodes },
+        now,
+        idAllocator,
+      }),
+    );
+    yield* Ref.update(events, (existing) => [...existing, ...plan.events]);
+    yield* Ref.update(effects, (existing) => [...existing, ...plan.effects]);
+  });
+
+  /**
    * Thread lineage and fork origin are immutable, so this
    * is safe to read without holding either thread's dispatch lock.
    */
@@ -13379,6 +13483,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "checkpoint.rollback.fail":
         yield* dispatchCheckpointRollbackFail(command, events);
+        break;
+      case "thread.runs.prune":
+        yield* dispatchThreadRunsPrune(command, events, effects);
         break;
       case "runtime-request.delivery.fail":
         yield* dispatchRuntimeRequestDeliveryFail(command, events);

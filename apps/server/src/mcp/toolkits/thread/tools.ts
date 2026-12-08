@@ -189,6 +189,18 @@ const ThreadTransferTool = Tool.make("t3_thread_transfer", {
   ]),
 }).annotate(Tool.Destructive, true);
 
+const ThreadPruneTool = Tool.make("t3_thread_prune", {
+  ...commandTool,
+  description:
+    "Remove finished turns from an idle thread: they leave its chat and the model's context for good. Files are not touched. `runIds`: those turns. `afterRunId`: every turn after that one. Get run ids from `t3_thread_read`. Removing the newest turns keeps the provider session and finishes shortly after the call; `t3_thread_read` shows them as `rolled_back` once gone. Removing older ones restarts the session from a text summary of the turns left.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: ThreadId,
+    runIds: Schema.optional(Schema.Array(RunId)),
+    afterRunId: Schema.optional(RunId),
+  }),
+}).annotate(Tool.Destructive, true);
+
 const ThreadSearchTool = Tool.make("t3_thread_search", {
   ...commandTool,
   description:
@@ -242,6 +254,7 @@ export const ThreadToolkit = Toolkit.make(
   ThreadSearchTool,
   ThreadConfigureTool,
   ThreadTransferTool,
+  ThreadPruneTool,
   ThreadOrganizeTool,
   PendingRequestTool,
   QueueTool,

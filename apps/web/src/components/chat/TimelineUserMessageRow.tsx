@@ -4,6 +4,7 @@ import { findRevealRef } from "./markdownFindContext";
 import {
   type EnvironmentId,
   type MessageId,
+  type RunId,
   type ScheduledTaskId,
   type ServerProviderSkill,
   ThreadId,
@@ -35,6 +36,7 @@ import {
   MessagesSquareIcon,
   Redo2Icon,
   PencilIcon,
+  Trash2Icon,
 } from "lucide-react";
 import { Link as LinkIconNode } from "lucide";
 import { Button, InlineButton } from "../ui/button";
@@ -346,6 +348,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               {typeof revertTurnCount === "number" && (
                 <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
               )}
+              <RemoveUserMessageTurnButton runId={row.message.runId} />
               <MessageCopyButton text={text} variant="ghost" />
               {promptLink !== null && (
                 <MessageCopyButton
@@ -798,6 +801,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         {typeof revertTurnCount === "number" && (
           <RevertUserMessageButton turnCount={revertTurnCount} messageId={row.message.id} />
         )}
+        <RemoveUserMessageTurnButton runId={row.message.runId} />
         {copyText && (
           <MessageCopyButton
             text={contextClipboardFragment ? copyText : plainText}
@@ -1099,6 +1103,35 @@ function RevertUserMessageButton({
         <PencilIcon className="size-3" />
       </TooltipTrigger>
       <TooltipPopup side="top">Edit from here</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+function RemoveUserMessageTurnButton({ runId }: { runId: RunId | null }) {
+  const ctx = use(TimelineRowCtx);
+  const activity = use(TimelineRowActivityCtx);
+  const onRemoveTurn = ctx.onRemoveTurn;
+  // A fork shows its source's turns, which only the source thread can remove.
+  if (onRemoveTurn === undefined || runId === null || !ctx.runs.some((run) => run.id === runId))
+    return null;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={activity.isRevertingCheckpoint || activity.isWorking}
+            onClick={() => onRemoveTurn(runId)}
+            aria-label="Remove turn"
+          />
+        }
+      >
+        <Trash2Icon className="size-3" />
+      </TooltipTrigger>
+      <TooltipPopup side="top">Remove turn</TooltipPopup>
     </Tooltip>
   );
 }

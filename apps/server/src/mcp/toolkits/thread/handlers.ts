@@ -332,6 +332,14 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       }),
     ),
   ),
+  t3_thread_prune: writesThread((input) =>
+    dispatch(input.threadId, (common) => ({
+      ...common,
+      type: "thread.runs.prune",
+      ...(input.runIds === undefined ? {} : { runIds: input.runIds }),
+      ...(input.afterRunId === undefined ? {} : { afterRunId: input.afterRunId }),
+    })),
+  ),
   t3_thread_organize: writesThread((input) =>
     Effect.gen(function* () {
       const { threads, projection, caller } = yield* readThread(input.threadId);

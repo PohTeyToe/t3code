@@ -113,10 +113,10 @@ const make = Effect.gen(function* () {
       | { readonly type: "complete"; readonly title?: string } = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,
-        ["messages"],
+        ["messages", "runs"],
         input.kind.type === "initial"
-          ? { messageIds: [input.kind.messageId] }
-          : { messageRoles: ["user", "assistant"] },
+          ? { messageIds: [input.kind.messageId], runStatuses: ["rolled_back"] }
+          : { messageRoles: ["user", "assistant"], runStatuses: ["rolled_back"] },
       );
       if (projection.thread.titleRegeneration?.requestId !== input.requestId) {
         return { type: "stale" as const };
@@ -144,8 +144,12 @@ const make = Effect.gen(function* () {
                 attachments: message.attachments,
               };
       } else {
+        const removed = new Set(projection.runs.map((run) => run.id));
         context = formatThreadTitleContext(
-          projection.messages.filter((message) => !message.streaming),
+          projection.messages.filter(
+            (message) =>
+              !message.streaming && (message.runId === null || !removed.has(message.runId)),
+          ),
         );
       }
       if (context.message.length === 0 && context.attachments.length === 0) {

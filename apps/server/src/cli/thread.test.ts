@@ -1,8 +1,16 @@
 import { assert, it } from "@effect/vitest";
 import { RunId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
-import { readLatestMessages, type ThreadTools, titleFromMessage, waitForRun } from "./thread.ts";
+import {
+  pruneRuns,
+  readLatestMessages,
+  type ThreadTools,
+  titleFromMessage,
+  waitForRun,
+} from "./thread.ts";
 
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
@@ -71,6 +79,46 @@ it.effect("--wait reports its run's result when a later run is the one waiting",
       runId,
       status: "completed",
     });
+  }),
+);
+
+it.effect("prune waits for the provider to truncate the turns after --after", () =>
+  Effect.gen(function* () {
+    const runs = (newest: string) => ({
+      recentRuns: [
+        { runId: "run-4", ordinal: 4, status: "queued" },
+        { runId: "run-3", ordinal: 3, status: newest },
+        { runId: "run-2", ordinal: 2, status: newest === "failed" ? "completed" : "rolled_back" },
+        { runId, ordinal: 1, status: "completed" },
+      ],
+    });
+    const { tools, calls } = scriptedTools({
+      t3_thread_read: [runs("failed"), runs("failed"), runs("rolled_back")],
+      t3_thread_prune: [{ sequence: 7 }],
+    });
+
+    const removed = yield* pruneRuns(tools, { threadId, runIds: [], afterRunId: runId }).pipe(
+      Effect.forkChild,
+    );
+    yield* TestClock.adjust("500 millis");
+
+    assert.deepStrictEqual(yield* Fiber.join(removed), ["run-3", "run-2"]);
+    assert.deepStrictEqual(calls.find((entry) => entry.tool === "t3_thread_prune")?.args, {
+      threadId,
+      afterRunId: runId,
+    });
+
+    const older = scriptedTools({
+      t3_thread_read: [runs("failed")],
+      t3_thread_prune: [{ sequence: 8 }],
+    });
+    assert.isUndefined(
+      yield* pruneRuns(older.tools, {
+        threadId,
+        runIds: [RunId.make("run-before-the-window")],
+        afterRunId: undefined,
+      }),
+    );
   }),
 );
 

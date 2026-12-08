@@ -5,6 +5,7 @@ import type { SessionPhase } from "../../types";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   AuthOrchestrationOperateScope,
+  CommandId,
   type EnvironmentId,
   type MessageId,
   type ScopedThreadRef,
@@ -20,11 +21,14 @@ import {
 import { readLocalApi } from "../../localApi";
 import { findRevertCheckpoint } from "../../session-logic";
 import { type ChatMessage } from "../../types";
-import { newThreadId } from "~/lib/utils";
+import * as Option from "effect/Option";
+import { newThreadId, randomUUID } from "~/lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useComposerDraftStore } from "../../composerDraftStore";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { waitForThreadShell } from "../../state/entities";
+import { waitForAtomValue } from "../../state/waitForAtomValue";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { openRevertConfirm } from "./ChatOverlayHosts";
 import { assetEnvironment } from "../../state/assets";
 import { readEnvironmentScope } from "../../state/session";
@@ -89,6 +93,65 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   const forkThreadFromRun = useAtomCommand(threadEnvironment.forkFromRun, {
     reportFailure: false,
   });
+  const pruneThreadRuns = useOrchestrationCommand(threadEnvironment.pruneRuns, {
+    reportFailure: false,
+  });
+
+  const onRemoveTurn = async (runId: RunId) => {
+    const localApi = readLocalApi();
+    if (
+      !localApi ||
+      !activeThread ||
+      isRevertingCheckpoint ||
+      activeEnvironmentUnavailable ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    )
+      return;
+    const confirmed = await localApi.dialogs.confirm(
+      "Remove this turn? It leaves the chat and the model's context for good. Files stay as they are.",
+    );
+    if (!confirmed) return;
+    setThreadError(activeThread.id, null);
+    const commandId = CommandId.make(randomUUID());
+    const result = await pruneThreadRuns({
+      environmentId,
+      input: { threadId: activeThread.id, runIds: [runId], commandId },
+    });
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      const error = squashAtomCommandFailure(result);
+      setThreadError(
+        activeThread.id,
+        error instanceof Error ? error.message : "Failed to remove this turn.",
+      );
+      return;
+    }
+    // Removing the newest turns finishes after the command, and the provider can still refuse.
+    const threadAtom = environmentThreadDetails.stateAtom(routeThreadRef);
+    const failure = () => {
+      const rollbackFailure = Option.getOrNull(appAtomRegistry.get(threadAtom).data)?.thread
+        .rollbackFailure;
+      return rollbackFailure?.requestId === commandId ? rollbackFailure : undefined;
+    };
+    await waitForAtomValue({
+      registry: appAtomRegistry,
+      atom: threadAtom,
+      predicate: (state) =>
+        failure() !== undefined ||
+        Option.getOrNull(state.data)?.runs.some(
+          (run) => run.id === runId && run.status === "rolled_back",
+        ) === true,
+      timeoutMs: 120_000,
+    });
+    const refused = failure();
+    if (refused !== undefined) {
+      setThreadError(
+        activeThread.id,
+        `${refused.message} Remove the turn again to drop it by restarting the session.`,
+      );
+    }
+  };
+  const onRemoveTurnStable = useStableCallback((runId: RunId) => void onRemoveTurn(runId));
 
   const onRevertToTurnCount = async (
     turnCount: number,
@@ -218,6 +281,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   return {
     onConfirmRevertStable,
     onForkFromRunStable,
+    onRemoveTurnStable,
     onRevertTimelineTurnStable,
   };
 }

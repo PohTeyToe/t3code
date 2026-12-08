@@ -403,6 +403,14 @@ describe("ThreadTitleRegenerationService", () => {
           threadId,
           text: "Investigate the flaky login test",
         });
+        yield* recordRun({
+          threadId,
+          runId: RunId.make("run:title:landing:removed"),
+          ordinal: 9,
+          user: "Removed request",
+          assistant: "Removed reply",
+          status: "rolled_back",
+        });
         const requestId = yield* armRegeneration({ command: "command:title:landing:1", threadId });
 
         yield* titleRegeneration.execute({ threadId, requestId, kind: { type: "regenerate" } });
@@ -411,6 +419,7 @@ describe("ThreadTitleRegenerationService", () => {
         assert.equal(call?.previousTitle, "Seed title");
         assert.equal(call?.cwd, "/repo");
         assert.include(call?.message, "USER:\nInvestigate the flaky login test");
+        assert.notInclude(call?.message, "Removed");
         const projection = yield* threads.getThreadProjection(threadId);
         assert.equal(projection.thread.title, "Fresh title");
         assert.isNotOk(projection.thread.titleRegeneration);
