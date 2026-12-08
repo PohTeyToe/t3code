@@ -12169,6 +12169,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const projection = yield* loadProjectionForCommand(command, [
       "runs",
+      "attempts",
       "providerThreads",
       "providerSessions",
       "checkpoints",
@@ -12204,7 +12205,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const onlyActiveHolds =
       holders.length === 1 && holders[0]?.id === projection.thread.activeProviderThreadId;
-    if (selection.tailCheckpoint !== undefined && !truncationFailed && onlyActiveHolds) {
+    // An earlier prune can have replaced the native session; a checkpoint from before it has no
+    // place in the new one to truncate to.
+    const keptRun = projection.runs.find(
+      (run) => run.ordinal === selection.tailCheckpoint?.appRunOrdinal,
+    );
+    const keptNativeThreadId = projection.attempts.find(
+      (attempt) => attempt.id === keptRun?.activeAttemptId,
+    )?.nativeThreadId;
+    const checkpointInSession =
+      selection.tailCheckpoint?.appRunOrdinal === null ||
+      (keptNativeThreadId !== undefined &&
+        keptNativeThreadId === holders[0]?.nativeThreadRef?.nativeId);
+    if (
+      selection.tailCheckpoint !== undefined &&
+      !truncationFailed &&
+      onlyActiveHolds &&
+      checkpointInSession
+    ) {
       const eventsBefore = yield* Ref.get(events);
       const effectsBefore = yield* Ref.get(effects);
       const truncated = yield* Effect.result(

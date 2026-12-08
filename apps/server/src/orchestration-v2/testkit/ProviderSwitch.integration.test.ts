@@ -1473,6 +1473,34 @@ describe("orchestration v2 provider switching", () => {
             assert.include(history, text("answer", ordinal));
           }
           assert.notInclude(history, "pruned");
+
+          // The turn before 4 ran in the session the removal dropped, so nothing can truncate to it.
+          const rebuilt = yield* orchestrator.dispatch({
+            type: "thread.runs.prune",
+            commandId: CommandId.make("prune:rebuilt"),
+            threadId,
+            afterRunId: before.runs[2]!.id,
+          });
+          assert.notInclude(
+            rebuilt.storedEvents.map((stored) => stored.event.type),
+            "checkpoint.rollback-requested",
+          );
+          yield* worker.drain();
+          yield* runToCompletion(6);
+          yield* runToCompletion(7);
+          // Turn 6 ran in the current session, so a provider that can roll back truncates to it.
+          const newest = yield* orchestrator.dispatch({
+            type: "thread.runs.prune",
+            commandId: CommandId.make("prune:newest"),
+            threadId,
+            afterRunId: (yield* orchestrator.getThreadProjection(threadId)).runs[5]!.id,
+          });
+          assert.equal(
+            newest.storedEvents.some(
+              (stored) => stored.event.type === "checkpoint.rollback-requested",
+            ),
+            prunedOrdinal !== 3,
+          );
         }).pipe(
           Effect.provide(
             ProviderReplayHarness.layerWithRegistry(
@@ -1492,10 +1520,16 @@ describe("orchestration v2 provider switching", () => {
     ),
   );
 
-  it.live("keeps a removed turn out of every provider session and stored handoff", () =>
+  it.live.each([
+    { pruned: 1, name: "a turn another provider received as a handoff" },
+    { pruned: 2, name: "a second provider's turn that never started" },
+  ])("keeps the turns left in a stored handoff after removing $name", ({ pruned: prunedOrdinal }) =>
     Effect.scoped(
       Effect.gen(function* () {
-        const cwd = yield* checkpointWorkspace("prune-handoff");
+        const name = `prune-handoff-${prunedOrdinal}`;
+        const cwd = yield* checkpointWorkspace(name);
+        const text = (kind: string, ordinal: number) =>
+          ordinal === prunedOrdinal ? `pruned ${kind}` : `kept ${kind} ${ordinal}`;
         const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
         const injectedHistory = yield* Ref.make<ReadonlyArray<unknown>>([]);
         const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
@@ -1504,7 +1538,7 @@ describe("orchestration v2 provider switching", () => {
             driver: CLAUDE_DRIVER,
             capabilities: ClaudeProviderCapabilitiesV2,
             modelSelection: CLAUDE_MODEL_SELECTION,
-            responseByRunOrdinal: { 1: "pruned answer" },
+            responseByRunOrdinal: { 1: text("answer", 1) },
             capturedTurns,
           }),
           makeTestAdapter({
@@ -1512,11 +1546,13 @@ describe("orchestration v2 provider switching", () => {
             driver: CODEX_DRIVER,
             capabilities: CodexProviderCapabilitiesV2,
             modelSelection: CODEX_MODEL_SELECTION,
-            responseByRunOrdinal: { 2: "kept answer 2", 3: "kept answer 3" },
+            responseByRunOrdinal: { 2: text("answer", 2), 3: "kept answer 3" },
             capturedTurns,
             injectedHistory,
-            // Its handoff of run 1 stays stored for the next Codex turn.
-            failedRunOrdinals: new Set([2]),
+            // Either way run 2 fails, so its handoff of run 1 stays stored for the next Codex turn.
+            ...(prunedOrdinal === 2
+              ? { failStartOnce: yield* Ref.make(true) }
+              : { failedRunOrdinals: new Set([2]) }),
             nativeThreadGeneration: yield* Ref.make(0),
           }),
         ]);
@@ -1565,27 +1601,31 @@ describe("orchestration v2 provider switching", () => {
             branch: null,
             worktreePath: null,
           });
-          yield* runToEnd(1, CLAUDE_MODEL_SELECTION, "pruned request");
-          yield* runToEnd(2, CODEX_MODEL_SELECTION, "kept request 2");
+          yield* runToEnd(1, CLAUDE_MODEL_SELECTION, text("request", 1));
+          yield* runToEnd(2, CODEX_MODEL_SELECTION, text("request", 2));
           const before = yield* orchestrator.getThreadProjection(threadId);
-          assert.include(yield* encodeJson(before.contextHandoffs), "pruned answer");
+          assert.equal(before.runs[1]?.status, "failed");
+          assert.include(yield* encodeJson(before.contextHandoffs), text("answer", 1));
 
           yield* orchestrator.dispatch({
             type: "thread.runs.prune",
             commandId: CommandId.make("prune-handoff:prune"),
             threadId,
-            runIds: [before.runs[0]!.id],
+            runIds: [before.runs[prunedOrdinal - 1]!.id],
           });
           yield* worker.drain();
           const pruned = yield* orchestrator.getThreadProjection(threadId);
           assert.equal(pruned.thread.activeProviderThreadId, before.thread.activeProviderThreadId);
-          assert.deepEqual(
-            pruned.providerThreads.map(({ nativeThreadRef, lastRunOrdinal }) => ({
-              nativeThreadRef,
-              lastRunOrdinal,
-            })),
-            before.providerThreads.map(() => ({ nativeThreadRef: null, lastRunOrdinal: null })),
-          );
+          if (prunedOrdinal === 1) {
+            // Both sessions saw run 1, and neither may write itself back.
+            assert.deepEqual(
+              pruned.providerThreads.map(({ nativeThreadRef, lastRunOrdinal }) => ({
+                nativeThreadRef,
+                lastRunOrdinal,
+              })),
+              before.providerThreads.map(() => ({ nativeThreadRef: null, lastRunOrdinal: null })),
+            );
+          }
 
           const injectedBefore = (yield* Ref.get(injectedHistory)).length;
           yield* runToEnd(3, CODEX_MODEL_SELECTION, "kept request 3");
@@ -1593,13 +1633,13 @@ describe("orchestration v2 provider switching", () => {
             (yield* Ref.get(injectedHistory)).slice(injectedBefore),
             (yield* Ref.get(capturedTurns)).at(-1)?.text,
           ]);
-          assert.include(delivered, "kept request 2");
+          assert.include(delivered, text("request", prunedOrdinal === 1 ? 2 : 1));
           assert.notInclude(delivered, "pruned");
         }).pipe(
           Effect.provide(
             ProviderReplayHarness.layerWithRegistry(
               {
-                name: "prune-handoff",
+                name,
                 runtimePolicyOverride: {
                   cwd,
                   approvalPolicy: "never",

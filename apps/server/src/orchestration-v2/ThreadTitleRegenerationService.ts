@@ -131,10 +131,13 @@ const make = Effect.gen(function* () {
         readonly message: string;
         readonly attachments: ReadonlyArray<ChatAttachment>;
       };
+      const removed = new Set(projection.runs.map((run) => run.id));
+      const inConversation = (message: OrchestrationV2ConversationMessage) =>
+        !message.streaming && (message.runId === null || !removed.has(message.runId));
       if (input.kind.type === "initial") {
         const messageId = input.kind.messageId;
         const message = projection.messages.find(
-          (candidate) => candidate.id === messageId && !candidate.streaming,
+          (candidate) => candidate.id === messageId && inConversation(candidate),
         );
         context =
           message === undefined
@@ -144,13 +147,7 @@ const make = Effect.gen(function* () {
                 attachments: message.attachments,
               };
       } else {
-        const removed = new Set(projection.runs.map((run) => run.id));
-        context = formatThreadTitleContext(
-          projection.messages.filter(
-            (message) =>
-              !message.streaming && (message.runId === null || !removed.has(message.runId)),
-          ),
-        );
+        context = formatThreadTitleContext(projection.messages.filter(inConversation));
       }
       if (context.message.length === 0 && context.attachments.length === 0) {
         return { type: "complete" as const };

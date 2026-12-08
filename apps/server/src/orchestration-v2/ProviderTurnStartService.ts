@@ -366,6 +366,11 @@ export const layer: Layer.Layer<
           .filter((transfer) => transfer.type === "subagent_result")
           .map((transfer) => transfer.id),
       );
+      const removedRunIds = new Set(
+        projection.runs.filter((source) => source.status === "rolled_back").map(({ id }) => id),
+      );
+      const isRemoved = (message: { readonly runId: RunId | null }) =>
+        message.runId !== null && removedRunIds.has(message.runId);
       const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
         handoff.status === "ready" &&
         (handoff.targetRunId === run.id ||
@@ -376,6 +381,9 @@ export const layer: Layer.Layer<
                 (source.status === "failed" ||
                   source.status === "interrupted" ||
                   source.status === "cancelled" ||
+                  // A removed turn's handoff still carries the turns before it.
+                  (source.status === "rolled_back" &&
+                    handoff.history?.messages.some((message) => !isRemoved(message)) === true) ||
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
                     // Compaction and /goal turns defer history to the next turn.
@@ -388,11 +396,6 @@ export const layer: Layer.Layer<
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
         ContextHandoffService.isSideChatContextHandoff(handoff);
-      const removedRunIds = new Set(
-        projection.runs.filter((source) => source.status === "rolled_back").map(({ id }) => id),
-      );
-      const isRemoved = (message: { readonly runId: RunId | null }) =>
-        message.runId !== null && removedRunIds.has(message.runId);
       // A handoff stored before its source turns were removed must not bring them back.
       const withoutRemovedRuns = (handoff: OrchestrationV2ContextHandoff) =>
         handoff.history?.messages.some(isRemoved) === true
@@ -1110,17 +1113,24 @@ export const layer: Layer.Layer<
             coveredRunOrdinals: { from: 1, to: Math.max(1, run.ordinal - 1) },
             strategy: "full_thread_summary",
             runs: projection.runs,
-            // Rolled-back and pruned runs left the conversation, so the rebuilt session skips them.
-            items: ContextHandoffService.visibleConversationItems(
-              projection,
-              (yield* projectionStore.getTurnStartHistory(input.threadId)).filter(
-                (item) =>
-                  item.runId === null ||
-                  projection.runs.some(
-                    (source) => source.id === item.runId && source.ordinal < run.ordinal,
-                  ),
+            items: [
+              // A fork's session also held the turns it inherited.
+              ...(yield* ContextHandoffService.readInheritedHandoffItems(
+                projectionStore,
+                projection.thread,
+              )),
+              // Rolled-back and pruned runs left the conversation, so the rebuilt session skips them.
+              ...ContextHandoffService.visibleConversationItems(
+                projection,
+                (yield* projectionStore.getTurnStartHistory(input.threadId)).filter(
+                  (item) =>
+                    item.runId === null ||
+                    projection.runs.some(
+                      (source) => source.id === item.runId && source.ordinal < run.ordinal,
+                    ),
+                ),
               ),
-            ),
+            ],
             createdAt,
           });
           return { handoff, transferId, createdAt };
