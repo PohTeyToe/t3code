@@ -1,1 +1,1 @@
-{"command": "date; cat /c/lab/b1.log; node .try/sum.mjs C:/lab/b1"}
+{"command": "date; for r in b1 b2 b3 b4; do [ -f /c/lab/$r/phases.json ] && L=\"$L C:/lab/$r\"; done; node .try/sum.mjs $L 2>&1; tail -c 1500 /c/lab/b1/event-loop-stalls.ndjson || true"}
