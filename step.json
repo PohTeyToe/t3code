@@ -1,1 +1,1 @@
-{"command": "tail -1 /c/lab/grow.log; (nohup bash .try/winrun.sh b > /c/lab/run.log 2>&1 < /dev/null &); echo started"}
+{"command": "date; cat /c/lab/b1.log; node .try/sum.mjs C:/lab/b1"}
