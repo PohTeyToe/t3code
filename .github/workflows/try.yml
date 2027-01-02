@@ -1,0 +1,76 @@
+{
+ "name": "try",
+ "on": {
+  "push": {
+   "branches": [
+    "try/1798894233-5c09422b8d24e45c"
+   ]
+  }
+ },
+ "permissions": {
+  "contents": "read"
+ },
+ "jobs": {
+  "try": {
+   "strategy": {
+    "fail-fast": false,
+    "matrix": {
+     "on": [
+      "windows-latest"
+     ]
+    }
+   },
+   "name": "${{ matrix.on }}",
+   "runs-on": "${{ matrix.on }}",
+   "timeout-minutes": 300,
+   "steps": [
+    {
+     "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+     "with": {
+      "persist-credentials": false,
+      "fetch-depth": 50
+     }
+    },
+    {
+     "uses": "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+     "with": {
+      "node-version": "26.15.1",
+      "package-manager-cache": false
+     }
+    },
+    {
+     "name": "command",
+     "id": "command",
+     "run": "export OUT=\"${OUT//\\\\//}\"; mkdir -p \"$OUT\"\necho \"--- try-on ---\"\nbash .try/win-setup.sh",
+     "shell": "bash",
+     "env": {
+      "OUT": "${{ runner.temp }}/out"
+     }
+    },
+    {
+     "if": "!cancelled()",
+     "uses": "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3",
+     "with": {
+      "script": "\nconst fs = require('fs'), cp = require('child_process'), path = require('path'), T = process.env.RUNNER_TEMP, OUT = T.replace(/\\\\/g, '/') + '/out', win = process.platform === 'win32'\nconst wait = ms => new Promise(r => setTimeout(r, ms)), {URL: url, STEPS: branch, SETUP: setup} = process.env\nconst env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ACTIONS_|INPUT_|STEPS$|SETUP$|URL$|LINE_PUB$)|TOKEN/i.test(k))); env.OUT = OUT\ncp.execSync('npm i --no-audit --no-fund --prefix \"' + T + '/up\" @actions/artifact@6.3.1', {stdio: 'ignore'}); fs.mkdirSync(OUT, {recursive: true})\nconst {DefaultArtifactClient} = await import(require('url').pathToFileURL(T + '/up/node_modules/@actions/artifact/lib/artifact.js').href), client = new DefaultArtifactClient()\nconst sent = new Map(), walk = d => fs.readdirSync(d, {withFileTypes: true}).flatMap(e => e.isDirectory() ? walk(path.join(d, e.name)) : e.isFile() ? [path.join(d, e.name)] : [])\nconst fresh = () => walk(OUT).filter(f => { const s = fs.statSync(f), mark = s.mtimeMs + ':' + s.size; if (sent.get(f) === mark) return false; sent.set(f, mark); return true })\nconst answer = async (id, {text, code, files, ...more}) => {\n  const box = path.join(T, 'answer-' + id), all = [path.join(box, 'answer.json')]; fs.mkdirSync(box); fs.writeFileSync(all[0], JSON.stringify({text, code, ...more}))\n  for (const f of files) { const to = path.join(box, 'out', path.relative(OUT, f)); fs.mkdirSync(path.dirname(to), {recursive: true}); fs.copyFileSync(f, to); all.push(to) }\n  for (let i = 0; ; i++) try { await client.uploadArtifact('r-' + id, all, box, {retentionDays: 1, compressionLevel: 1}); return } catch (e) { if (i > 2) throw e; await wait(2000) }\n}\nlet last = Date.now(), busy = 0, over = false; const done = new Set(); let turn = Promise.resolve()\nconst work = step => (busy++, turn = turn.then(() => one(step)).finally(() => { busy--; last = Date.now() }))\nconst one = async step => {\n  if (step.close) { over = true; return {text: '', code: 0, files: []} }\n  console.log('> ' + step.command); const script = T + '/step.sh', say = T + '/say.txt'; fs.writeFileSync(script, step.command + '\\n'); const fd = fs.openSync(say, 'w')\n  const p = cp.spawn(win ? 'C:/Program Files/Git/bin/bash.exe' : 'bash', ['-eo', 'pipefail', script], {cwd: process.env.GITHUB_WORKSPACE, env, stdio: ['ignore', fd, fd], detached: !win}); let late = false\n  const t = setTimeout(() => { late = true; win ? cp.spawnSync('taskkill', ['/T', '/F', '/PID', String(p.pid)]) : process.kill(-p.pid, 'SIGKILL') }, 600000)\n  const code = await new Promise(r => { p.on('exit', c => r(c ?? 1)); p.on('error', e => { fs.appendFileSync(say, String(e)); r(1) }) }); clearTimeout(t); fs.closeSync(fd)\n  return {text: fs.readFileSync(say, 'utf8').slice(-200000) + (late ? '\\nstopped after 10 minutes' : ''), code: late ? 124 : code, files: fresh()}\n}\nconst git = (...a) => new Promise(r => cp.execFile('git', ['-C', T + '/steps', ...a], {timeout: 60000, maxBuffer: 1 << 26}, (e, o) => r(o || '')))\nfs.mkdirSync(T + '/steps'); await git('init', '-q')\nconst {serve, tunnel} = await import(require('url').pathToFileURL(process.env.GITHUB_WORKSPACE + '/.try/line.mjs').href), line = await serve({pub: process.env.LINE_PUB, root: OUT, work}), way = await tunnel(line.port, T + '/line', env)\nawait answer('setup', {text: setup, code: setup === 'success' ? 0 : 1, url: way.url, files: fresh()})\nwhile (!over && (busy || Date.now() - last < 20 * 60000)) {\n  const at = (await git('ls-remote', url, 'refs/heads/' + branch)).split('\\t')[0]\n  if (!at || done.has(at)) { await wait(way.url ? 4000 : 1500); continue }\n  await git('fetch', '-q', '--depth', '1', url, at); let step; try { step = JSON.parse(await git('show', at + ':step.json')) } catch { await wait(1500); continue }\n  done.add(at); if (step.close || step.command) await answer(at, await work(step))\n}\nawait wait(1000); way.stop(); line.stop()\n"
+     },
+     "env": {
+      "URL": "https://github.com/PohTeyToe/t3code.git",
+      "STEPS": "try/1798894233-5c09422b8d24e45c-steps",
+      "SETUP": "${{ steps.command.outcome }}",
+      "LINE_PUB": "MCowBQYDK2VwAyEAoq0sUEqCfeZ1Mok2rR+Ut8wLWqHfJeFusE8ZUUgv+Mo="
+     }
+    },
+    {
+     "if": "always()",
+     "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+     "with": {
+      "name": "${{ matrix.on }}",
+      "path": "${{ runner.temp }}/out",
+      "if-no-files-found": "ignore",
+      "retention-days": 1
+     }
+    }
+   ]
+  }
+ }
+}
