@@ -1,1 +1,1 @@
-{}
+{"command": "cp /c/lab/h/base/userdata/logs/event-loop-stalls.ndjson $OUT/a-stalls.ndjson 2>/dev/null || true; ls /c/lab/finished 2>/dev/null || true; tail -qn 1 /c/lab/a?.log 2>/dev/null | cut -c1-120 || true"}
